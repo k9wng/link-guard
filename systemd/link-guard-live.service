@@ -1,0 +1,14 @@
+[Unit]
+Description=link-guard-live: report/block nodes that bring unapproved links into your AllStar nodes (reads IAX2 node lists)
+After=asterisk.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/link-guard-live
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

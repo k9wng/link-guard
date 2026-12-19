@@ -1,0 +1,9 @@
+/var/log/link-guard.log /var/log/link-guard-live.log {
+    weekly
+    rotate 12
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

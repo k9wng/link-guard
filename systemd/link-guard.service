@@ -1,0 +1,8 @@
+[Unit]
+Description=link-guard: report/block nodes that bring unapproved links into your AllStar nodes (public stats)
+After=asterisk.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/link-guard
+TimeoutStartSec=110

@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""link-guard: only allow nodes on an approved list to bring other links into our nodes.
+
+Every run (link-guard.timer, every 2 minutes) it looks at the direct links of the
+protected nodes, checks each connected AllStar node's own links on AllStarLink's
+public stats, and if that node is linked to anything besides us and isn't on the
+approved list it is reported (MODE=watch) or disconnected (MODE=enforce).
+
+Config:   /etc/link-guard/link-guard.conf   (MODE, PROTECTED, EXEMPT)
+Allowed:  /etc/link-guard/link-allowlist.txt (one node number per line)
+Log:      /var/log/link-guard.log  (+ journal tag link-guard)
+Stats API limit is 30 requests/minute, so
+lookups are cached for CACHE_S and capped per run.
+"""
+import json, os, re, subprocess, sys, time, urllib.request
+
+NAME = "link-guard"
+CONF = os.environ.get("LINK_GUARD_CONF", "/etc/link-guard/link-guard.conf")
+ALLOW = os.environ.get("LINK_GUARD_ALLOW", "/etc/link-guard/link-allowlist.txt")
+LOG = os.environ.get("LINK_GUARD_LOG", "/var/log/link-guard.log")
+STATE = os.environ.get("LINK_GUARD_STATE", "/var/lib/link-guard/state.json")
+CACHE_S = 240          # reuse a node's stats for 4 minutes
+MAX_FETCH = 22         # stats lookups per run (2.2 s apart, stays under 30/min)
+
+def conf():
+    c = {"MODE": "watch", "PROTECTED": "", "EXEMPT": "", "DISCONNECT": "*1"}
+    if os.path.exists(CONF):
+        for line in open(CONF):
+            m = re.match(r"\s*([A-Z_]+)\s*=\s*\"?([^\"#\n]*)\"?", line)
+            if m: c[m.group(1)] = m.group(2).strip()
+    if not c["PROTECTED"].split():
+        sys.exit(f"{NAME}: set PROTECTED (your node numbers) in {CONF}")
+    if c["MODE"] not in ("watch", "enforce"):
+        sys.exit(f"{NAME}: MODE must be watch or enforce in {CONF}")
+    return c
+
+def allowlist():
+    """node -> max nodes it may bring (None = unlimited). Line: '<node> [limit]  # comment'."""
+    if not os.path.exists(ALLOW): return {}
+    out = {}
+    for l in open(ALLOW):
+        f = l.split("#")[0].split()
+        if not f: continue
+        out[f[0]] = int(f[1]) if len(f) > 1 and f[1].isdigit() else None
+    return out
+
+def over_limit(node, count, allowed):
+    """True if node may not bring `count` other nodes."""
+    if count == 0: return False
+    if node not in allowed: return True
+    lim = allowed[node]
+    return lim is not None and count > lim
+
+def why(node, allowed):
+    return f" (approved limit {allowed[node]})" if node in allowed else ""
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    with open(LOG, "a") as f: f.write(line + "\n")
+    subprocess.run(["logger", "-t", "link-guard", msg])
+
+def direct_links(node):
+    out = subprocess.run(["asterisk", "-rx", f"rpt lstats {node}"], capture_output=True, text=True).stdout
+    return [l.split()[0] for l in out.splitlines() if "ESTABLISHED" in l]
+
+def stats_links(node):
+    req = urllib.request.Request(f"https://stats.allstarlink.org/api/stats/{node}",
+                                 headers={"User-Agent": "link-guard/1.0 (+https://github.com/k9wng/link-guard)"})
+    d = json.load(urllib.request.urlopen(req, timeout=10))
+    data = (d.get("stats") or {}).get("data") or {}
+    return [str(x) for x in (data.get("links") or [])]
+
+def main():
+    c = conf(); mode = c["MODE"]; enforce = mode == "enforce"
+    protected = c["PROTECTED"].split(); exempt = set(c["EXEMPT"].split()) | set(protected); allowed = allowlist()
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    try: st = json.load(open(STATE))
+    except Exception: st = {"cache": {}, "flagged": {}}
+    cache, flagged = st.setdefault("cache", {}), st.setdefault("flagged", {})
+    now = time.time(); fetched = 0
+    connected = {}
+    for p in protected:
+        for r in direct_links(p):
+            if r.isdigit() and r not in exempt: connected.setdefault(r, []).append(p)
+    # oldest cache entries first
+    for r in sorted(connected, key=lambda n: cache.get(n, {}).get("t", 0)):
+        ent = cache.get(r)
+        if not ent or now - ent["t"] > CACHE_S:
+            if fetched >= MAX_FETCH: continue
+            if fetched: time.sleep(2.2)
+            try:
+                ent = {"t": time.time(), "links": stats_links(r)}; cache[r] = ent
+            except Exception as e:
+                ent = None
+            fetched += 1
+        if not ent: continue
+        others = [x for x in ent["links"] if x not in exempt and x not in protected]
+        key = r
+        if over_limit(r, len(others), allowed):
+            if key not in flagged:
+                flagged[key] = now
+                verb = "BLOCKED" if enforce else "WOULD BLOCK"
+                log(f"{verb} {r} on {','.join(connected[r])}: brings {len(others)} other link(s){why(r, allowed)}: {' '.join(others[:12])}{' ...' if len(others) > 12 else ''}")
+            if enforce:
+                for p in connected[r]:
+                    subprocess.run(["asterisk", "-rx", f"rpt fun {p} {c['DISCONNECT']}{r}"], capture_output=True)
+        elif key in flagged and not over_limit(r, len(others), allowed):
+            del flagged[key]
+    # forget nodes no longer connected
+    for k in list(flagged):
+        if k not in connected: del flagged[k]
+    for k in list(cache):
+        if now - cache[k]["t"] > 3600: del cache[k]
+    json.dump(st, open(STATE, "w"))
+
+if __name__ == "__main__":
+    main()

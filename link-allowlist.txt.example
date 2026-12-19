@@ -1,0 +1,8 @@
+# Nodes allowed to connect to your nodes while bringing their own other links.
+# One AllStar node number per line, optionally followed by the most nodes it may
+# bring (the whole chain behind it counts). No number = unlimited.
+# Anything after # is a comment. Changes take effect immediately.
+#
+# Examples:
+# 000000          # a friend's hub, unlimited
+# 000001 3        # may bring at most 3 nodes

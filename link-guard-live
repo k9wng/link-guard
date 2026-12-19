@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""link-guard-live: report/block nodes that bring unapproved links into our nodes,
+using the node lists that every link sends to Asterisk (no public stats, no polling delay).
+
+How it works: every AllStar link sends its whole node list ("L T123,R456,...") to us as an
+IAX2 TEXT frame every few seconds and right after any change. app_rpt stores these per link
+but has no command that shows them per link, so this service reads them passively from the
+network (a kernel BPF filter passes only incoming IAX2 TEXT frames on the IAX port; Asterisk is
+not touched). Each frame is matched to its link by source IP using `rpt lstats`.
+
+Config:   /etc/link-guard/link-guard.conf   (MODE, PROTECTED, EXEMPT; shared with link-guard)
+Allowed:  /etc/link-guard/link-allowlist.txt ('<node> [max nodes it may bring]', no number = unlimited)
+Log:      /var/log/link-guard-live.log (+ journal tag link-guard-live)
+Live view: /run/link-guard-live/links.json, or `link-guard-live --show`
+"""
+import json, os, re, socket, struct, subprocess, sys, time
+
+NAME = "link-guard-live"
+CONF = os.environ.get("LINK_GUARD_CONF", "/etc/link-guard/link-guard.conf")
+ALLOW = os.environ.get("LINK_GUARD_ALLOW", "/etc/link-guard/link-allowlist.txt")
+LOG = os.environ.get("LINK_GUARD_LOG", "/var/log/link-guard-live.log")
+STATEDIR = os.environ.get("LINK_GUARD_RUNDIR", "/run/link-guard-live")
+STATE = STATEDIR + "/links.json"
+IAX_PORT = 4569           # default; set IAX_PORT in the config if your iax.conf bindport differs
+LSTATS_EVERY = 15          # seconds between `rpt lstats` refreshes
+SO_ATTACH_FILTER = 26
+
+def conf():
+    c = {"MODE": "watch", "PROTECTED": "", "EXEMPT": "", "DISCONNECT": "*1"}
+    if os.path.exists(CONF):
+        for line in open(CONF):
+            m = re.match(r"\s*([A-Z_]+)\s*=\s*\"?([^\"#\n]*)\"?", line)
+            if m: c[m.group(1)] = m.group(2).strip()
+    if not c["PROTECTED"].split():
+        sys.exit(f"{NAME}: set PROTECTED (your node numbers) in {CONF}")
+    if c["MODE"] not in ("watch", "enforce"):
+        sys.exit(f"{NAME}: MODE must be watch or enforce in {CONF}")
+    return c
+
+def allowlist():
+    """node -> max nodes it may bring (None = unlimited). Line: '<node> [limit]  # comment'."""
+    if not os.path.exists(ALLOW): return {}
+    out = {}
+    for l in open(ALLOW):
+        f = l.split("#")[0].split()
+        if not f: continue
+        out[f[0]] = int(f[1]) if len(f) > 1 and f[1].isdigit() else None
+    return out
+
+def over_limit(node, count, allowed):
+    """True if node may not bring `count` other nodes."""
+    if count == 0: return False
+    if node not in allowed: return True
+    lim = allowed[node]
+    return lim is not None and count > lim
+
+def why(node, allowed):
+    return f" (approved limit {allowed[node]})" if node in allowed else ""
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    with open(LOG, "a") as f: f.write(line + "\n")
+    subprocess.run(["logger", "-t", "link-guard-live", msg])
+
+def lstats(protected):
+    """ip -> list of (remote node, our node) for established links."""
+    m = {}
+    for p in protected:
+        out = subprocess.run(["asterisk", "-rx", f"rpt lstats {p}"], capture_output=True, text=True).stdout
+        for l in out.splitlines():
+            f = l.split()
+            if len(f) >= 2 and "ESTABLISHED" in l:
+                m.setdefault(f[1], []).append((f[0], p))
+    return m
+
+def bpf():
+    # classic BPF: IPv4, UDP, not a fragment, dst port 4569, IAX full frame, frametype 7 (TEXT)
+    prog, labels, fix = [], {}, []
+    def ins(code, k=0, jt=None, jf=None):
+        prog.append([code, jt, jf, k]); return len(prog) - 1
+    ins(0x28, 12);            ins(0x15, 0x0800, "n", "drop")
+    ins(0x30, 23);            ins(0x15, 17, "n", "drop")
+    ins(0x28, 20);            ins(0x45, 0x1fff, "drop", "n")
+    ins(0xb1, 14)                                     # X = IP header length
+    ins(0x48, 16);            ins(0x15, IAX_PORT, "n", "drop")   # UDP dst port
+    ins(0x50, 22);            ins(0x45, 0x80, "n", "drop")       # full frame bit
+    ins(0x50, 32);            ins(0x15, 7, "n", "drop")          # IAX frametype TEXT
+    ins(0x06, 0xffff); labels["drop"] = ins(0x06, 0)
+    out = b""
+    for i, (code, jt, jf, k) in enumerate(prog):
+        rel = lambda t: 0 if t in (None, "n") else labels[t] - i - 1
+        out += struct.pack("HBBI", code, rel(jt), rel(jf), k)
+    return out, len(prog)
+
+def show():
+    try: d = json.load(open(STATE))
+    except Exception: print("no state yet"); return
+    print(f"updated {d['updated']}  mode={d['mode']}")
+    for r in sorted(d["links"], key=lambda r: -len(r["brings"])):
+        print(f"{r['node']:>8} on {r['ours']:<14} {r['ip']:<16} brings {len(r['brings']):>3}  {' '.join(r['brings'][:15])}{' ...' if len(r['brings'])>15 else ''}")
+
+def main():
+    if "--show" in sys.argv: return show()
+    global IAX_PORT
+    IAX_PORT = int(conf().get("IAX_PORT") or 4569)   # conf() exits with a message if PROTECTED isn't set
+    os.makedirs(STATEDIR, exist_ok=True)
+    prog, n = bpf()
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+    import ctypes
+    cbuf = ctypes.create_string_buffer(prog, len(prog))
+    fprog = struct.pack("HL", n, ctypes.addressof(cbuf))
+    s.setsockopt(socket.SOL_SOCKET, SO_ATTACH_FILTER, fprog)
+    s.settimeout(2)
+    lists, ipmap, last_ls, flagged, last_write = {}, {}, 0, {}, 0
+    log(f"started (mode={conf()['MODE']})")
+    while True:
+        now = time.time()
+        c = conf(); protected = c["PROTECTED"].split(); exempt = set(c["EXEMPT"].split()) | set(protected)
+        if now - last_ls > LSTATS_EVERY:
+            ipmap = lstats(protected); last_ls = now
+            live = {r for v in ipmap.values() for r, _ in v}
+            for k in list(lists):
+                if k not in live: del lists[k]
+            for k in list(flagged):
+                if k not in live: del flagged[k]
+        try:
+            pkt, addr = s.recvfrom(4096)
+        except socket.timeout:
+            pkt = None
+        if pkt and addr[2] != socket.PACKET_OUTGOING:
+            ip = pkt[14:]; ihl = (ip[0] & 15) * 4
+            src = socket.inet_ntoa(ip[12:16]); iax = ip[ihl + 8:]
+            txt = iax[12:].split(b"\0")[0].decode("ascii", "replace")
+            if txt.startswith("L"):
+                peers = ipmap.get(src)
+                if peers is None and now - last_ls > 2:
+                    ipmap = lstats(protected); last_ls = now; peers = ipmap.get(src)
+                if peers:
+                    nodes = [x for x in re.findall(r"[TRC]([A-Za-z0-9]+)", txt[1:])]
+                    remotes = {r for r, _ in peers}
+                    for r, ours in peers:
+                        if r in exempt: continue
+                        others = [x for x in nodes if x not in exempt and x not in protected and x not in remotes]
+                        ent = lists.setdefault(r, {"ours": set(), "ip": src})
+                        ent["ours"].add(ours); ent["brings"] = others; ent["t"] = now
+                        ambiguous = len(remotes) > 1
+                        allowed = allowlist()
+                        if over_limit(r, len(others), allowed) and not ambiguous:
+                            if r not in flagged:
+                                flagged[r] = now
+                                verb = "BLOCKED" if c["MODE"] == "enforce" else "WOULD BLOCK"
+                                log(f"{verb} {r} on {','.join(sorted(ent['ours']))}: brings {len(others)} other link(s){why(r, allowed)}: {' '.join(others[:15])}{' ...' if len(others) > 15 else ''}")
+                            if c["MODE"] == "enforce":
+                                for o in sorted(ent["ours"]):
+                                    subprocess.run(["asterisk", "-rx", f"rpt fun {o} {c['DISCONNECT']}{r}"], capture_output=True)
+                        elif r in flagged and not over_limit(r, len(others), allowed):
+                            del flagged[r]
+        if now - last_write > 10:
+            rows = [{"node": r, "ours": ",".join(sorted(v["ours"])), "ip": v["ip"], "brings": v.get("brings", []),
+                     "age_s": int(now - v.get("t", now))} for r, v in lists.items()]
+            tmp = STATE + ".tmp"
+            json.dump({"updated": time.strftime("%Y-%m-%d %H:%M:%S"), "mode": c["MODE"], "links": rows}, open(tmp, "w"))
+            os.replace(tmp, STATE); last_write = now
+
+if __name__ == "__main__":
+    main()

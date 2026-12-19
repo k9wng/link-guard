@@ -1,0 +1,21 @@
+# link-guard settings, shared by link-guard and link-guard-live.
+# Changes take effect on the next run / within seconds; no restart needed.
+
+# MODE: watch   = only log who would be disconnected (start here)
+#       enforce = disconnect them
+MODE=watch
+
+# Your node numbers to protect (space separated). Required.
+PROTECTED=""
+
+# Nodes never checked and never counted as "other links": your private nodes,
+# hubs and anything permanently linked to your nodes. Your PROTECTED nodes are
+# always exempt, so you don't need to list them here.
+EXEMPT=""
+
+# DTMF function that disconnects a link on your node (the default ASL "ilink 1" is *1).
+# The command sent is:  rpt fun <your node> <DISCONNECT><remote node>
+DISCONNECT="*1"
+
+# link-guard-live only: the UDP port Asterisk's IAX2 listens on (bindport in iax.conf).
+IAX_PORT=4569
