@@ -58,6 +58,36 @@ Then:
 Uninstall: `sudo ./uninstall.sh` (keeps your settings and logs) or
 `sudo ./uninstall.sh --purge`.
 
+## Set it up with an AI assistant
+
+If you use an AI assistant that can run commands on your node (for example Claude
+Code over SSH), paste this prompt to have it do the setup with you:
+
+```
+I want to install link-guard (https://github.com/k9wng/link-guard) on this AllStarLink
+node. Read the README in that repository first, then:
+
+1. Check the requirements: this is ASL3 or app_rpt where `asterisk -rx "rpt lstats <node>"`
+   works, Python 3 and systemd are present, and I have root. Tell me if anything is
+   missing before going further.
+2. Find my nodes: list the nodes in /etc/asterisk/rpt.conf and the current links of each
+   with `rpt lstats`. Show me what you found and ask me which nodes to protect (PROTECTED)
+   and which are my own private nodes or hubs that should be exempt (EXEMPT). Don't guess.
+3. Clone the repository and run `sudo ./install.sh`. Set PROTECTED and EXEMPT in
+   /etc/link-guard/link-guard.conf. Keep MODE=watch. Check my IAX port (bindport in
+   /etc/asterisk/iax.conf) and set IAX_PORT if it isn't 4569. Check that *1 is the
+   "disconnect link" function in my rpt.conf [functions]; if not, set DISCONNECT.
+4. Ask me whether to run link-guard (public stats, every 2 minutes), link-guard-live
+   (reads the IAX2 node lists, within seconds) or both, then enable them.
+5. Confirm they're running (systemctl status, journalctl) and show me
+   `sudo link-guard-live --show` if it's enabled.
+6. Don't change anything in Asterisk's own configuration, don't restart Asterisk, and
+   never set MODE=enforce yourself. When I ask later, read
+   /var/log/link-guard.log and /var/log/link-guard-live.log, summarize which nodes would
+   have been disconnected and how often, and help me build
+   /etc/link-guard/link-allowlist.txt. Only switch to enforce when I explicitly tell you to.
+```
+
 ## Files
 
 | Path | What |
